@@ -128,7 +128,7 @@ The score is advisory. The gate itself trusts only status and time.
 
 Key note, stated plainly: today the API signs JSON with Predge's API key, while the program verifies the compact 97-byte message against the attestor key in its config. In the demo the relayer checks the API signature off-chain and the configured devnet attestor key signs the compact message; `evidence_hash` ties each on-chain record to exactly one API-signed record. Next step: the API returns the 97-byte message signed directly, so nobody re-signs.
 
-Output for Polymarket 1484949 on a local validator (transaction links omitted), recorded before the key rotation. `13fa3d18a369e6c7` is revoked from 21 Oct 2026, and the script now pins the current key `3b6551a6439b9bda` and rejects records signed by the old one:
+Output for Polymarket 1484949 on a local validator (transaction links omitted), recorded before the key rotation. `13fa3d18a369e6c7` is revoked from 21 Oct 2026, and the script now pins the current key `998912866a4361a5` and rejects records signed by the old one:
 
 ```
 Market    "Netanyahu out by March 31?" (Polymarket 1484949)
@@ -144,6 +144,8 @@ vault deposit 0.01 SOL (example_consumer 6HSBJp8n4wM3RdjbbJY5XoKkBAH16HL8hEPbgk1
 Jupiter Predict: POLY-1484949 (provider polymarket), status closed, result no, resolveAt 2026-04-05T06:14:32.577Z
   Polygon on-chain outcome (signed by Predge): No
 ```
+
+**Old signing key.** The records `examples/api-settlement-risk-*.json` and the 14 October 2026 fixture in `sdk/test/fixtures/` were signed by Predge key `13fa3d18a369e6c7`. That key was revoked on 21 October 2026 (reason in the [key registry](https://api.predge.io/.well-known/predge-keys.json): Railway environment variable breach). The records are kept unchanged as history. A current verifier rejects them, so do not rely on their signatures.
 
 ## Devnet
 

@@ -3,16 +3,16 @@
 // GET /v1/settlement-risk/<polymarket market id> returns a record whose
 // `attestation` holds:
 //   canonical           JSON of `payload`, keys sorted at every level, no whitespace
-//   signature           ed25519 by `public_key` over the UTF-8 bytes of `canonical`
+//   signature           ed25519 by `public_key`; `version` says over what (see signedMessage)
 //   content_hash        sha256(canonical), hex
-//   envelope_signature  ed25519 over the canonical form of `attestation` minus this field
+//   envelope_signature  the same, for the canonical form of `attestation` minus this field
 //
 // The verifier below is offline: it needs the record and a trusted key, no
 // network. Port of scripts/api-record.ts (same canonicalisation and the same
 // mapping to on-chain attestations), plus the content_hash and envelope checks.
 import { ed25519 } from "@noble/curves/ed25519";
 import { Attestation, polymarketMarketKey } from "./attestation.js";
-import { OPEN_DISPUTE_RISK_BPS, PREDGE_API_BASE, PREDGE_ATTESTATION_KEY_HEX, REVOKED_ATTESTATION_KEYS_HEX, Status } from "./constants.js";
+import { OPEN_DISPUTE_RISK_BPS, PREDGE_API_BASE, PREDGE_ATTESTATION_KEY_HEX, RETIRED_ATTESTATION_KEYS_HEX, REVOKED_ATTESTATION_KEYS_HEX, Status } from "./constants.js";
 import { bytesEqual, fromHex, sha256, toHex } from "./bytes.js";
 
 export interface ApiDispute {
@@ -145,7 +145,7 @@ export function attestationKeysFrom(doc: PredgeKeysDocument): string[] {
 }
 
 export interface VerifyOptions {
-  /** Hex ed25519 keys to trust. Default: [PREDGE_ATTESTATION_KEY_HEX]. */
+  /** Hex ed25519 keys to trust. Default: the current key and the retired ones. */
   trustedKeys?: string[];
   /**
    * Check a record signed by a revoked key instead of rejecting it, for reading
@@ -175,6 +175,18 @@ export interface VerifiedSettlementRecord {
   envelopeSignatureChecked: boolean;
 }
 
+/**
+ * The bytes a signature covers, by the envelope `version` (https://data.predge.io/canonicalization.md, 4a):
+ * v1 signs the canonical text itself, v2 signs "predge-attest-v2\n" + its sha256 in hex.
+ * The version is read, never guessed; throws on one this SDK does not know.
+ */
+export function signedMessage(version: string, canonical: string): Uint8Array {
+  const bytes = new TextEncoder().encode(canonical);
+  if (version === "predge-attest-v1") return bytes;
+  if (version === "predge-attest-v2") return new TextEncoder().encode(`predge-attest-v2\n${toHex(sha256(bytes))}`);
+  throw new Error(`unsupported attestation version ${version}`);
+}
+
 function ed25519Verify(sigHex: string, msg: Uint8Array, pkHex: string): boolean {
   try {
     const sig = fromHex(sigHex);
@@ -192,14 +204,14 @@ function ed25519Verify(sigHex: string, msg: Uint8Array, pkHex: string): boolean 
  *  - algorithm is ed25519 and `public_key` is one of the trusted keys (`kid`, if present, is its prefix);
  *  - `payload` re-canonicalises to exactly `canonical`;
  *  - sha256(canonical) == `content_hash`;
- *  - `signature` verifies over `canonical`;
+ *  - `signature` verifies for the envelope `version` (v1 or v2);
  *  - `envelope_signature`, if present, verifies over the canonical envelope without it.
  */
 export function verifySettlementRecord(rec: SettlementRiskRecord, opts: VerifyOptions = {}): VerifiedSettlementRecord {
   const a = rec?.attestation;
   if (!a) throw new Error("record has no attestation");
   if (a.algorithm !== "ed25519") throw new Error(`unsupported algorithm ${a.algorithm}`);
-  const trusted = (opts.trustedKeys ?? [PREDGE_ATTESTATION_KEY_HEX]).map((k) => k.toLowerCase());
+  const trusted = (opts.trustedKeys ?? [PREDGE_ATTESTATION_KEY_HEX, ...RETIRED_ATTESTATION_KEYS_HEX]).map((k) => k.toLowerCase());
   const signer = String(a.public_key ?? "").toLowerCase();
   if (REVOKED_ATTESTATION_KEYS_HEX.includes(signer) && !opts.allowRevokedKeys) {
     throw new Error(`record signed by ${a.public_key}, which is a revoked key`);
@@ -221,12 +233,12 @@ export function verifySettlementRecord(rec: SettlementRiskRecord, opts: VerifyOp
     throw new Error("record has no content_hash (pass requireContentHash: false for older records)");
   }
 
-  if (!ed25519Verify(a.signature, canonical, signer)) throw new Error("ed25519 signature does not verify over `canonical`");
+  if (!ed25519Verify(a.signature, signedMessage(a.version, a.canonical), signer)) throw new Error(`ed25519 signature does not verify as ${a.version}`);
 
   let envelopeSignatureChecked = false;
   if (a.envelope_signature !== undefined) {
     const { envelope_signature, ...rest } = a;
-    if (!ed25519Verify(envelope_signature, new TextEncoder().encode(canonicalize(rest)), signer)) {
+    if (!ed25519Verify(envelope_signature, signedMessage(a.version, canonicalize(rest)), signer)) {
       throw new Error("envelope_signature does not verify");
     }
     envelopeSignatureChecked = true;
