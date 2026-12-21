@@ -3,7 +3,7 @@
 // GET https://api.predge.io/v1/settlement-risk/<polymarket market id> returns
 // a settlement-risk record plus `attestation`: an ed25519 signature by
 // Predge's published attestation key over `canonical` (JSON, keys sorted at
-// every level, no whitespace). This module:
+// every level, no whitespace) or, in version 2, over its sha256. This module:
 //   1. re-canonicalises `payload` and checks it equals `canonical`;
 //   2. verifies the signature against the pinned Predge key;
 //   3. maps the signed facts to the 97-byte attestations the Solana program
@@ -18,7 +18,7 @@ import { Attestation, OPEN_DISPUTE_RISK_BPS, Status, polymarketKey, sha256, toUn
  * purpose: whoever can change an env var should not be able to swap the
  * trusted signer.
  */
-export const PREDGE_API_KEY_HEX = "3b6551a6439b9bda0de7e3b8dc89f276b2141fdfde310f762e663ab4ba2e9d1b";
+export const PREDGE_API_KEY_HEX = "998912866a4361a5da16d95853d406c7b78b3887d45ff49c369db927c643aeed";
 
 /** Revoked from 2026-10-21T00:00:00Z. Same list as `REVOKED_ATTESTATION_KEYS_HEX` in the SDK. */
 export const REVOKED_API_KEYS_HEX = ["13fa3d18a369e6c71bf941563ba47822b30182273d5106a0e8fb61c5016352d9"];
@@ -82,6 +82,14 @@ export interface VerifiedRecord {
   title: string;
 }
 
+/** What a signature covers, by the envelope `version`. Same rule as `signedMessage` in the SDK. */
+function signedMessage(version: string, canonical: string): Buffer {
+  const bytes = Buffer.from(canonical, "utf8");
+  if (version === "predge-attest-v1") return bytes;
+  if (version === "predge-attest-v2") return Buffer.from(`predge-attest-v2\n${sha256(bytes).toString("hex")}`, "utf8");
+  throw new Error(`unsupported attestation version ${version}`);
+}
+
 /** Throws unless the record is signed by `trustedKeyHex`, not revoked unless `allowRevoked`, over its own payload. */
 export function verifyApiRecord(rec: ApiRecord, trustedKeyHex = PREDGE_API_KEY_HEX, allowRevoked = false): VerifiedRecord {
   const a = rec.attestation;
@@ -95,7 +103,7 @@ export function verifyApiRecord(rec: ApiRecord, trustedKeyHex = PREDGE_API_KEY_H
   }
   if (canonicalize(a.payload) !== a.canonical) throw new Error("payload does not re-canonicalise to `canonical`");
   const canonical = Buffer.from(a.canonical, "utf8");
-  const ok = nacl.sign.detached.verify(canonical, Buffer.from(a.signature, "hex"), Buffer.from(a.public_key, "hex"));
+  const ok = nacl.sign.detached.verify(signedMessage(a.version, a.canonical), Buffer.from(a.signature, "hex"), Buffer.from(a.public_key, "hex"));
   if (!ok) throw new Error("ed25519 signature does not verify");
   return { payload: a.payload, canonical, evidenceHash: sha256(canonical), title: rec.market?.question ?? a.payload.market_id };
 }

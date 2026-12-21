@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   OPEN_DISPUTE_RISK_BPS,
   PREDGE_ATTESTATION_KEY_HEX,
+  RETIRED_ATTESTATION_KEYS_HEX,
   REVOKED_ATTESTATION_KEYS_HEX,
   SettlementRiskRecord,
   Status,
@@ -23,13 +24,15 @@ import { hex, readJson, rootDepsInstalled } from "./helpers.js";
 // Saved from GET /v1/settlement-risk/<id>: the examples/ files on 7 Oct 2026
 // (before the API added content_hash), the sdk fixture on 14 Oct 2026 (with
 // content_hash, kid and envelope_signature), all signed by the key revoked on
-// 21 Oct 2026, so they are read with LEGACY. The 2026-11-04 fixtures are live
-// responses signed by the current key.
+// 21 Oct 2026, so they are read with LEGACY. The 2026-11-04 fixture is a live
+// v1 response signed by the key retired on 26 Nov 2026, the 2026-12-21 one a live
+// predge-attest-v2 response signed by the current key.
 const OLD_2169995 = "examples/api-settlement-risk-2169995.json";
 const OLD_1484949 = "examples/api-settlement-risk-1484949.json";
 const REVOKED_1484949 = "sdk/test/fixtures/api-settlement-risk-1484949-2026-10-14.json";
+const LIVE_2169995 = "sdk/test/fixtures/api-settlement-risk-2169995-2026-12-21.json";
 const NEW_1484949 = "sdk/test/fixtures/api-settlement-risk-1484949-2026-11-04.json";
-const KEYS = "sdk/test/fixtures/predge-keys-2026-11-04.json";
+const KEYS = "sdk/test/fixtures/predge-keys-2026-12-21.json";
 const LEGACY = { trustedKeys: REVOKED_ATTESTATION_KEYS_HEX, allowRevokedKeys: true };
 const rec = (p: string): SettlementRiskRecord => readJson(p);
 const unix = (iso: string) => Math.floor(Date.parse(iso) / 1000);
@@ -41,8 +44,10 @@ describe("pinned key", () => {
   });
   it("lists every revoked key as revoked in the published keys document, and none as active", () => {
     const doc = readJson(KEYS);
-    const revoked = doc.keys.filter((k: any) => k.status === "revoked").map((k: any) => k.public_key);
+    const revoked = doc.keys.filter((k: any) => k.role === "attestation" && k.status === "revoked").map((k: any) => k.public_key);
     expect(revoked).toEqual(REVOKED_ATTESTATION_KEYS_HEX);
+    const retired = doc.keys.filter((k: any) => k.role === "attestation" && k.status === "retired").map((k: any) => k.public_key);
+    expect(retired).toEqual(RETIRED_ATTESTATION_KEYS_HEX);
     for (const k of REVOKED_ATTESTATION_KEYS_HEX) expect(attestationKeysFrom(doc)).not.toContain(k);
   });
   it("ignores keys with another role or inactive keys", () => {
@@ -53,15 +58,46 @@ describe("pinned key", () => {
 });
 
 describe("verifySettlementRecord", () => {
-  it("verifies a current record: content_hash, signature, kid and envelope", () => {
+  it("verifies a v1 record under the retired key: content_hash, signature, kid and envelope", () => {
     const r = rec(NEW_1484949);
     const v = verifySettlementRecord(r);
     expect(v.contentHashChecked).toBe(true);
     expect(v.envelopeSignatureChecked).toBe(true);
-    expect(v.signer).toBe(PREDGE_ATTESTATION_KEY_HEX);
+    expect(v.signer).toBe(RETIRED_ATTESTATION_KEYS_HEX[0]);
     expect(toHex(v.evidenceHash)).toBe(r.attestation.content_hash);
     expect(toHex(v.evidenceHash)).toBe(toHex(sha256(r.attestation.canonical)));
     expect(v.title).toBe("Netanyahu out by March 31?");
+  });
+
+  it("verifies a live predge-attest-v2 record under the current key", () => {
+    const r = rec(LIVE_2169995);
+    expect(r.attestation.version).toBe("predge-attest-v2");
+    const v = verifySettlementRecord(r, { requireEnvelopeSignature: true });
+    expect(v.signer).toBe(PREDGE_ATTESTATION_KEY_HEX);
+    expect(v.contentHashChecked && v.envelopeSignatureChecked).toBe(true);
+    // The on-chain evidence_hash is still sha256(canonical), whatever the signature version.
+    expect(toHex(v.evidenceHash)).toBe(r.attestation.content_hash);
+    expect(attestationFromRecord(v).status).toBe(Status.SETTLED);
+  });
+
+  it("never lets one signature version pass as the other, and refuses unknown versions", () => {
+    const as = (p: string, version: any) => {
+      const r = rec(p);
+      r.attestation.version = version;
+      return () => verifySettlementRecord(r);
+    };
+    expect(as(LIVE_2169995, "predge-attest-v1")).toThrow(/signature/);
+    expect(as(NEW_1484949, "predge-attest-v2")).toThrow(/signature/);
+    for (const v of ["predge-attest-v3", "", undefined]) expect(as(LIVE_2169995, v)).toThrow(/unsupported attestation version/);
+  });
+
+  it("rejects a tampered v2 record", () => {
+    const r = rec(LIVE_2169995);
+    r.attestation.payload.dispute_count = "0";
+    expect(() => verifySettlementRecord(r)).toThrow(/canonical/);
+    r.attestation.canonical = canonicalize(r.attestation.payload);
+    r.attestation.content_hash = toHex(sha256(r.attestation.canonical));
+    expect(() => verifySettlementRecord(r)).toThrow(/signature/);
   });
 
   it("verifies the older fixtures when content_hash is not required", () => {
@@ -198,14 +234,16 @@ describe("mapping a signed record to attestations", () => {
       [OLD_2169995, unix("2026-06-04T00:34:19Z")],
       [OLD_1484949, unix("2026-04-05T06:13:09Z")],
       [NEW_1484949, undefined],
+      [LIVE_2169995, undefined],
     ] as const) {
-      const revoked = p !== NEW_1484949;
+      const revoked = p === OLD_2169995 || p === OLD_1484949;
+      const key = revoked ? REVOKED_ATTESTATION_KEYS_HEX[0] : p === NEW_1484949 ? RETIRED_ATTESTATION_KEYS_HEX[0] : undefined;
       const ours = timelineFromRecord(
         verifySettlementRecord(rec(p), { ...(revoked ? LEGACY : {}), requireContentHash: false }),
         { settledAt },
       );
       const theirs = script.timelineAttestations(
-        script.verifyApiRecord(rec(p) as any, revoked ? REVOKED_ATTESTATION_KEYS_HEX[0] : undefined, revoked),
+        script.verifyApiRecord(rec(p) as any, key, revoked),
         { settledAt },
       );
       expect(ours.length).toBe(theirs.length);
